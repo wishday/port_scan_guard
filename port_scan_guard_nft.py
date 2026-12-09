@@ -436,7 +436,8 @@ DB_VACUUM_AFTER_CLEANUP = False  # 清理后是否 VACUUM（重写全库，慎�
 # ★ NOTIFY_ENABLED 是通知总开关，与 DRY_RUN 无关：
 #   开启后 ban / ban_failed / dry_run 都会发信，邮件主题会标注 [DRY_RUN]。
 # ★ ICMP 仅记录模式（ENABLE_ICMP_BAN=False）的事件由 NOTIFY_ICMP_PROBE
-#   单独控制；ICMP 封禁本身走 ban()，属于正常封禁通知。
+#   单独控制（0 不发 / 1 随扫描聚合 / 2 每日摘要）；ICMP 封禁本身走
+#   ban()，属于正常封禁通知。
 # ★ 授权码只保存在本文件：仓库里请保持空值，部署机 chmod 600 后再填写。
 NOTIFY_ENABLED      = False
 SMTP_HOST           = ""          # 如 smtp.qq.com
@@ -451,7 +452,15 @@ SMTP_TIMEOUT        = 10          # 连接/读取超时（秒）
 NOTIFY_INTERVAL     = 300         # 聚合窗口（秒）：首条立即发，窗口内合并
 NOTIFY_MAX_PENDING  = 5000        # 内存中最多攒多少条，超出丢最旧
 NOTIFY_MAX_LINES    = 100         # 单封邮件最多列多少条明细
-NOTIFY_ICMP_PROBE   = True        # 仅记录模式的 ICMP 探测是否也发信
+# 仅记录模式的 ICMP 探测（ENABLE_ICMP_BAN=False）怎么发信：
+#   0 = 不发，只在数据库留记录
+#   1 = 跟端口扫描同一套聚合规则（首条立即、窗口内合并、免打扰暂存）
+#   2 = 不进实时队列，只写库；每天在免打扰结束时发一封统计摘要，不列明细
+# ICMP 封禁（ENABLE_ICMP_BAN=True）的 result 是 ban/ban_failed，走正常
+# 封禁通知，不受本项影响。
+# ★ 模式 2 的发送时刻固定为 NOTIFY_QUIET_END（免打扰结束），因此必须配置
+#   免打扰时段；未配置时启动校验会提示，不会静默不发。
+NOTIFY_ICMP_PROBE   = 1
 NOTIFY_QUIET_START  = ""          # 免打扰开始，如 "23:00"；留空表示关闭
 NOTIFY_QUIET_END    = ""          # 免打扰结束，如 "07:00"
 NOTIFY_RETRY        = 3           # 发送失败重试次数
@@ -479,7 +488,8 @@ ICMP_PROBE_RE = re.compile(
 _searcher_v4 = None
 _searcher_v6 = None
 _db_conn     = None
-_db_lock     = threading.Lock()   # 后台写库线程内串行使用（清理与写入）
+_db_lock     = threading.Lock()   # 保护 _db_conn：写库线程（清理/写入）与
+                                  # 通知线程（ICMP 摘要日期）共用
 # ip2region.Searcher 内部共用文件句柄（seek/read）与 io_count，
 # 不是线程安全的：离线查询统一串行化，防止多调用点并发复用。
 _ip_lookup_lock = threading.Lock()
@@ -497,6 +507,11 @@ _notify_pending = []
 _notify_lock = threading.Lock()
 _notify_wake = threading.Event()
 _notify_stop = threading.Event()
+# 通知线程的轮询间隔。事件入队与退出都用 Event.set() 主动唤醒，这个
+# timeout 只决定"时间敏感状态"的检查频率：免打扰结束补发、每日摘要锚点、
+# 重试退避到期。30 秒的代价是这些动作最多晚 30 秒（邮件场景无感），换来
+# 空转开销从每秒一次唤醒降到每 30 秒一次（实测约 13 s/天 → 0.3 s/天）。
+_NOTIFY_POLL_INTERVAL = 30.0
 _notify_thread = None
 _notify_last_sent = None          # monotonic 时间；None 表示本次运行还没发过
 _notify_retry_at = 0.0
@@ -504,6 +519,14 @@ _notify_retry_count = 0
 _notify_auth_until = 0.0
 _notify_auth_warned = False
 _notify_dropped_total = 0
+# ICMP 每日摘要（NOTIFY_ICMP_PROBE=2）独立走一套重试状态：与主队列共用
+# 退避会让两边的失败互相阻塞（摘要重试期间实时通知被压住，反之亦然）。
+# ★ 是否该发只由"免打扰刚结束"这个一次性事件决定（见 worker 循环），
+#   不按日期判断，因此不需要持久化：重启后若不在免打扰时段，当天自然
+#   跳过，不会因为重启而重复发。
+_digest_pending = False           # 免打扰已结束，摘要还没发出去
+_digest_retry_at = 0.0
+_digest_retry_count = 0
 _last_queue_warn_ts = 0.0
 _queue_dropped_total = 0         # 队列满时被挤掉/丢弃的记录累计数
 
@@ -687,6 +710,15 @@ def _parse_hhmm(value):
     return hour * 60 + minute
 
 
+def _digest_anchor():
+    """模式 2 的每日摘要锚点（当天 0 点起的分钟数）；未配置免打扰返回 None。
+
+    锚点固定取免打扰结束时间：那是"允许打扰"的起点，也是全天最可能看
+    邮件的时间点，不需要再单独配一个发送时刻。
+    """
+    return _parse_hhmm(NOTIFY_QUIET_END)
+
+
 def _validate_notify_config(errs):
     """校验邮件通知配置；NOTIFY_ENABLED=False 时直接跳过。"""
     if not isinstance(NOTIFY_ENABLED, bool):
@@ -743,9 +775,14 @@ def _validate_notify_config(errs):
             ("NOTIFY_RETRY", NOTIFY_RETRY, 0)):
         if not isinstance(val, int) or isinstance(val, bool) or val < minimum:
             errs.append(f"{name}={val!r} 必须是 >= {minimum} 的整数")
-    if not isinstance(NOTIFY_ICMP_PROBE, bool):
-        errs.append(f"NOTIFY_ICMP_PROBE={NOTIFY_ICMP_PROBE!r} 必须是 "
-                    f"True/False")
+    # 三态开关：必须先排除 bool，否则 True/False 会被当成 1/0 蒙混过关
+    if isinstance(NOTIFY_ICMP_PROBE, bool) \
+            or not isinstance(NOTIFY_ICMP_PROBE, int) \
+            or NOTIFY_ICMP_PROBE not in (0, 1, 2):
+        errs.append(
+            f"NOTIFY_ICMP_PROBE={NOTIFY_ICMP_PROBE!r} 只能填整数 0/1/2"
+            f"（0=不发，1=随扫描聚合发送，2=每日摘要），"
+            f"True/False 请改成 1/0")
 
     qs, qe = NOTIFY_QUIET_START, NOTIFY_QUIET_END
     if bool(qs) != bool(qe):
@@ -759,6 +796,15 @@ def _validate_notify_config(errs):
         elif ms == me:
             errs.append("NOTIFY_QUIET_START 与 NOTIFY_QUIET_END 不能相同"
                         "（留空表示关闭免打扰）")
+
+    # 模式 2 的锚点就是免打扰结束：两者都空时摘要永远没有触发点，属于
+    # "配置看起来正常、功能静默失效"，必须在启动阶段就拦下来。
+    # 只填一个的情况已由上面的成对校验负责，这里不重复报错。
+    if NOTIFY_ICMP_PROBE == 2 and not qs and not qe:
+        errs.append(
+            "NOTIFY_ICMP_PROBE=2 的摘要固定在免打扰结束时发送，但当前"
+            "未配置免打扰时段；请填写 NOTIFY_QUIET_START 与 "
+            'NOTIFY_QUIET_END（如 "23:00" 与 "07:00"）')
 
 
 def _validate_config():
@@ -1312,10 +1358,24 @@ def setup_firewall():
                       f"nft list table inet {NFT_TABLE}", flush=True)
         else:
             print("[!] 无可回滚的旧配置，系统当前无防护", flush=True)
-        if "conntrack" in (r.stderr or "").lower():
+        low_err = (r.stderr or "").lower()
+        if "conntrack" in low_err:
             print("[!] 以上错误与 conntrack 相关：内核缺 nf_conntrack 时，"
                   "请把 UDP_NEW_CONN_ONLY 与 ENABLE_FLAG_SCAN 设为 False",
                   flush=True)
+        elif "log prefix" in low_err and (
+                "no such file or directory" in low_err
+                or "could not process rule" in low_err):
+            # ★ 实测（精简内核/容器）：缺 nf_log 模块时，nft 对**每条 log
+            #   规则**都报 "Could not process rule: No such file or directory"，
+            #   ^^^ 指向 log 关键字。字面意思是"文件不存在"，与日志模块毫无
+            #   关联，极易被误判成表名写错或 nft 版本问题，必须点破。
+            print("[!] 报错指向 log 规则、内容却是 No such file or directory："
+                  "通常不是配置写错，而是内核缺少 nf_log 模块"
+                  "（nf_log_syslog / nf_log_ipv4 / nf_log_ipv6）。"
+                  "精简内核与容器环境常见；容器还需 "
+                  "net.netfilter.nf_log_all_netns=1。"
+                  "验证方法见 readme 2.2 节", flush=True)
         sys.exit("[!] 退出（请修复配置后重启）")
 
     # 恢复封禁记录：按剩余时间恢复，避免重启后封禁被无限续期。
@@ -1590,6 +1650,10 @@ def init_ip_lookup():
     _db_conn.execute("CREATE INDEX IF NOT EXISTS idx_port       ON bans(port)")
     _db_conn.execute("CREATE INDEX IF NOT EXISTS idx_protocol   ON bans(protocol)")
     _db_conn.execute("CREATE INDEX IF NOT EXISTS idx_event_type ON bans(event_type)")
+    # 复合索引供每日 ICMP 摘要的 "event_type + 时间范围" 聚合使用：
+    # 单列 idx_event_type 在几十万行时仍要回表读 ts 逐行过滤。
+    _db_conn.execute("CREATE INDEX IF NOT EXISTS idx_event_ts  "
+                     "ON bans(event_type, ts)")
     _db_conn.commit()
 
 
@@ -2231,14 +2295,198 @@ def _send_mail(subject: str, body: str):
             smtp.send_message(msg)
 
 
+# ---------------- ICMP 每日摘要（NOTIFY_ICMP_PROBE=2） ----------------
+
+# 固定回溯 24 小时，不记 last_digest_ts：窗口只由"当前时刻"决定，重启、
+# 重试都不会重复计数。代价是停机跨过锚点的那天不发，数据仍在库里可查。
+_ICMP_DIGEST_WINDOW = 86400
+
+
+def _counter_or_unknown(rows):
+    """把归属地为 NULL 的行折成"未知"，并合并同名桶。
+
+    直接 Counter(dict(rows)) 会让未解析出归属地的记录在邮件里显示成
+    "None 5"，与明细里的"未知"不一致。
+    """
+    out = Counter()
+    for key, cnt in rows:
+        out[key or UNKNOWN] += cnt
+    return out
+
+
+def _open_readonly_db():
+    """摘要专用的独立只读连接。
+
+    ★ 不能复用 _db_conn：它被写库线程长期持有，在 _db_lock 下跑一天几万
+      行的聚合会把封禁记录写入整段堵住。WAL 允许一个写 + 多个读并发，
+      独立连接读的是快照，既不抢写锁也不阻塞写库线程。
+    """
+    conn = sqlite3.connect(DB_PATH, timeout=5)
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+
+def _build_icmp_digest():
+    """查库聚合过去 24 小时的 ICMP 探测；无记录时返回 None。
+
+    ★ 统计口径是"去重后入库条数"，不是原始 ping 包数：record_icmp_probe
+      对同一源 IP 有 10 秒去重窗口，不要把这里的数字当成包计数。
+    """
+    end_ts = time.time()
+    start_ts = end_ts - _ICMP_DIGEST_WINDOW
+    where = ("WHERE event_type = 'icmp' AND result = 'icmp_probe' "
+             "AND ts >= ? AND ts < ?")
+    args = (start_ts, end_ts)
+
+    conn = _open_readonly_db()
+    try:
+        total, uniq = conn.execute(
+            f"SELECT COUNT(*), COUNT(DISTINCT ip) FROM bans {where}",
+            args).fetchone()
+        if not total:
+            return None
+        countries = conn.execute(
+            f"SELECT country, COUNT(*) c FROM bans {where} "
+            f"GROUP BY country ORDER BY c DESC LIMIT 5", args).fetchall()
+        isps = conn.execute(
+            f"SELECT isp, COUNT(*) c FROM bans {where} "
+            f"GROUP BY isp ORDER BY c DESC LIMIT 5", args).fetchall()
+        top_ips = conn.execute(
+            f"SELECT ip, country, province, city, isp, COUNT(*) c "
+            f"FROM bans {where} GROUP BY ip "
+            f"ORDER BY c DESC, ip LIMIT 10", args).fetchall()
+        hours = conn.execute(
+            f"SELECT CAST(strftime('%H', ts, 'unixepoch', 'localtime') "
+            f"AS INTEGER) h, COUNT(*) c FROM bans {where} GROUP BY h",
+            args).fetchall()
+    finally:
+        conn.close()
+
+    # 24 个一小时的桶压成 4 段，邮件正文里一行能放下
+    buckets = [0, 0, 0, 0]
+    for h, c in hours:
+        if h is not None:
+            buckets[min(h // 6, 3)] += c
+    hour_str = " / ".join(f"{h:02d}-{h + 6:02d}时 {buckets[h // 6]}"
+                          for h in (0, 6, 12, 18))
+
+    tag = NFT_TABLE
+    start_str = time.strftime("%F %H:%M", time.localtime(start_ts))
+    end_str = time.strftime("%F %H:%M", time.localtime(end_ts))
+    subject = (f"[{tag}] ICMP 探测摘要 {total} 条"
+               f"（{time.strftime('%m-%d', time.localtime(end_ts))}）")
+    if DRY_RUN:
+        subject = "[DRY_RUN] " + subject
+    if len(subject) > 150:
+        subject = subject[:147] + "..."
+
+    lines = [
+        "Port Scan Guard ICMP 探测摘要",
+        f"实例: {tag}",
+        f"统计窗口: {start_str} ~ {end_str}（过去 24 小时）",
+        "说明: 仅统计 ICMP 仅记录模式（result=icmp_probe）的入库记录；"
+        "同一源 IP 10 秒内只记一条，条数不等于原始 ping 包数。",
+        "",
+        "汇总",
+        f"  记录条数: {total} 条",
+        f"  去重来源 IP: {uniq} 个",
+        f"  国家 Top5: {_fmt_counter(_counter_or_unknown(countries), 5)}",
+        f"  ISP Top5: {_fmt_counter(_counter_or_unknown(isps), 5)}",
+        f"  时段分布（本地时间）: {hour_str}",
+        "",
+        "高频来源 Top10",
+    ]
+    for i, (ip, country, province, city, isp, cnt) in enumerate(top_ips, 1):
+        loc = "/".join(x or UNKNOWN for x in (country, province, city, isp))
+        # 不按固定宽度补空格：归属地含中文，按字符数补齐在等宽字体下依然
+        # 对不齐（中文占两格），不如统一用两个空格分隔。
+        lines.append(f"  {i}. {ip}  {loc}  {cnt} 次")
+    if uniq > len(top_ips):
+        lines.append(f"  ...（其余 {uniq - len(top_ips)} 个来源省略，"
+                     f"可查询数据库）")
+    return subject, "\n".join(lines)
+
+
+def _digest_give_up(reason: str):
+    """当日放弃摘要：清掉待发标记，否则后续每次轮询都会再试一遍。"""
+    global _digest_pending, _digest_retry_at, _digest_retry_count
+    _digest_pending = False
+    _digest_retry_at = 0.0
+    _digest_retry_count = 0
+    print(f"[!] ICMP 摘要{reason}，今天不再重试", flush=True)
+
+
+def _send_icmp_digest():
+    """模式 2：待发标记已置位时发一封统计摘要。
+
+    ★ 触发条件是"免打扰刚结束"这个一次性事件（由 worker 置位），而不是
+      "当前时刻已过锚点"：后者在进程重启后依然成立，同一天会重复发。
+      翻转标记只在内存里，重启后若不在免打扰时段，当天就自然跳过——
+      这也是"停机跨过锚点那天不发"的同一套语义，不需要额外状态。
+    """
+    global _digest_pending, _digest_retry_at, _digest_retry_count
+
+    if not _digest_pending:
+        return False
+    if time.monotonic() < _digest_retry_at:
+        return False
+
+    # ★ 这里必须捕获 Exception 而不是 sqlite3.Error：摘要跑在通知线程里，
+    #   任何未预期异常（归属地字段异常、strftime 参数问题等）都会让整个线
+    #   程静默退出，之后连封禁告警都发不出去。主队列的 _build_notification
+    #   同样用了宽捕获，两条路径保持一致。
+    try:
+        built = _build_icmp_digest()
+    except Exception as e:  # noqa: BLE001 - 摘要异常不能拖垮通知线程
+        _digest_retry_count += 1
+        if _digest_retry_count > NOTIFY_RETRY:
+            _digest_give_up("查询连续失败")
+        else:
+            _digest_retry_at = time.monotonic() + 300
+            print(f"[!] ICMP 摘要查询失败（第 {_digest_retry_count} 次，"
+                  f"300s 后重试）: {e}", flush=True)
+        return False
+
+    if built is None:
+        # 当天没有探测记录：不发（否则每天一封"无探测"就成了新噪音），
+        # 但要清掉待发标记，避免每轮重新查库。
+        _digest_pending = False
+        print("[*] ICMP 摘要：过去 24 小时无探测记录，跳过", flush=True)
+        return False
+
+    subject, body = built
+    try:
+        _send_mail(subject, body)
+    except Exception as e:  # noqa: BLE001 - 通知线程不能因发送失败退出
+        _digest_retry_count += 1
+        if _digest_retry_count <= NOTIFY_RETRY:
+            backoff = 30 * (2 ** (_digest_retry_count - 1))
+            _digest_retry_at = time.monotonic() + backoff
+            print(f"[!] ICMP 摘要发送失败（第 {_digest_retry_count}/"
+                  f"{NOTIFY_RETRY} 次，{backoff}s 后重试）: {e}", flush=True)
+        else:
+            _digest_give_up("发送连续失败")
+        return False
+
+    _digest_pending = False
+    _digest_retry_at = 0.0
+    _digest_retry_count = 0
+    print(f"[*] ICMP 摘要已发送 → {', '.join(SMTP_TO)}", flush=True)
+    return True
+
+
 def _notify_worker_loop():
     global _notify_pending, _notify_last_sent, _notify_retry_at
     global _notify_retry_count, _notify_auth_until, _notify_auth_warned
-    global _notify_dropped_total
+    global _notify_dropped_total, _digest_pending
 
     was_quiet = False
+    # 本次"免打扰结束"是否已经给摘要置过位。不能直接拿 was_quiet 当条件：
+    # 它在"队列非空、但聚合窗口还没到"的 continue 分支里不会被清掉，会
+    # 连续多轮为真，导致摘要反复置位、同一个早上发好几封。
+    digest_armed = False
     while not _notify_stop.is_set():
-        _notify_wake.wait(timeout=1.0)
+        _notify_wake.wait(timeout=_NOTIFY_POLL_INTERVAL)
         _notify_wake.clear()
         if _notify_stop.is_set():
             break
@@ -2247,7 +2495,21 @@ def _notify_worker_loop():
         # was_quiet 不会被置位，补发的邮件会漏掉 [免打扰延迟] 标记。
         if _in_quiet_hours():
             was_quiet = True
+            digest_armed = False
             continue
+
+        # ICMP 每日摘要：不进主队列，所以队列为空时也要单独检查一次。
+        # 触发点是"免打扰刚结束"这一个一次性事件：只有经历翻转才置位，
+        # 所以重启后停在免打扰之外时，当天不会补发（避免重复发信）。
+        # 免打扰期间不会走到这里（上面的 continue 已跳过）。
+        if NOTIFY_ICMP_PROBE == 2:
+            if was_quiet and not digest_armed:
+                _digest_pending = True
+                digest_armed = True
+            try:
+                _send_icmp_digest()
+            except Exception as e:  # noqa: BLE001 - 兜底，线程不能死
+                print(f"[!] ICMP 摘要处理异常: {e}", flush=True)
 
         now = time.monotonic()
         with _notify_lock:
@@ -2327,6 +2589,10 @@ def _start_notify_worker():
     thread = threading.Thread(target=_notify_worker_loop,
                               name="mail-notify", daemon=True)
     thread.start()
+    # 先唤醒一次，让首轮检查立即执行：否则启动时正赶上补发点或摘要锚点，
+    # 也要白等一个 _NOTIFY_POLL_INTERVAL 才发（Event 的 set 状态会被保留，
+    # 线程尚未进入 wait 也不会丢）。
+    _notify_wake.set()
     # start() 失败时保持 _notify_thread 为 None，避免 finally 里对未启动
     # 的线程调用 join() 抛 RuntimeError 掩盖原始错误。
     _notify_thread = thread
@@ -2355,7 +2621,9 @@ def _notify_record(job: dict, info: dict):
         return
     # 只拦“仅记录”的 ICMP 探测；ICMP 封禁的 result 是 ban/ban_failed，
     # 不受 NOTIFY_ICMP_PROBE 影响。
-    if job.get("result") == "icmp_probe" and not NOTIFY_ICMP_PROBE:
+    # 模式 2 也不入实时队列：ICMP 探测的量级远大于端口扫描，挤进同一个
+    # NOTIFY_MAX_PENDING 会把真正重要的封禁通知顶掉（超限丢最旧）。
+    if job.get("result") == "icmp_probe" and NOTIFY_ICMP_PROBE in (0, 2):
         return
     _enqueue_notification({
         "ts": job["ts"],
@@ -2879,9 +3147,20 @@ def main():
               f"{SMTP_SECURITY.upper()}，收件人 {len(SMTP_TO)} 个，"
               f"聚合 {NOTIFY_INTERVAL}s（首条立即）{quiet}", flush=True)
         if ENABLE_ICMP_LOG and not ENABLE_ICMP_BAN:
-            print(f"[*] 邮件通知：ICMP 仅记录事件"
-                  f"{'也发送' if NOTIFY_ICMP_PROBE else '不发送'}",
-                  flush=True)
+            if NOTIFY_ICMP_PROBE == 0:
+                detail = "不发送（仅写库）"
+            elif NOTIFY_ICMP_PROBE == 1:
+                detail = "随端口扫描聚合发送"
+            else:
+                anchor = _digest_anchor()
+                at = (f"{anchor // 60:02d}:{anchor % 60:02d}"
+                      if anchor is not None else "未配置")
+                detail = f"每日 {at}（免打扰结束）发一封统计摘要，不列明细"
+            print(f"[*] 邮件通知：ICMP 仅记录事件 {detail}", flush=True)
+        elif NOTIFY_ICMP_PROBE == 2:
+            print("[!] NOTIFY_ICMP_PROBE = 2 但 ICMP 不在“仅记录”模式"
+                  "（ENABLE_ICMP_LOG=False 或 ENABLE_ICMP_BAN=True），"
+                  "库里不会有 icmp_probe 记录，摘要将始终为空", flush=True)
         if SMTP_SECURITY == "none" and SMTP_USER:
             print("[!] SMTP_SECURITY = none：授权码将以明文传输，"
                   "建议改用 465/ssl 或 587/starttls", flush=True)
