@@ -463,6 +463,9 @@ NOTIFY_MAX_LINES    = 100         # 单封邮件最多列多少条明细
 NOTIFY_ICMP_PROBE   = 1
 NOTIFY_QUIET_START  = ""          # 免打扰开始，如 "23:00"；留空表示关闭
 NOTIFY_QUIET_END    = ""          # 免打扰结束，如 "07:00"
+# 模式 2 摘要正文里"高频来源"最多列几条。SQL 与标题共用，改一处即可；
+# 仅 NOTIFY_ICMP_PROBE=2 时生效，超过上限才追加"其余省略"那行。
+NOTIFY_ICMP_DIGEST_TOP = 100
 NOTIFY_RETRY        = 3           # 发送失败重试次数
 
 # ============================================================
@@ -772,6 +775,7 @@ def _validate_notify_config(errs):
             ("NOTIFY_INTERVAL", NOTIFY_INTERVAL, 10),
             ("NOTIFY_MAX_PENDING", NOTIFY_MAX_PENDING, 1),
             ("NOTIFY_MAX_LINES", NOTIFY_MAX_LINES, 1),
+            ("NOTIFY_ICMP_DIGEST_TOP", NOTIFY_ICMP_DIGEST_TOP, 1),
             ("NOTIFY_RETRY", NOTIFY_RETRY, 0)):
         if not isinstance(val, int) or isinstance(val, bool) or val < minimum:
             errs.append(f"{name}={val!r} 必须是 >= {minimum} 的整数")
@@ -2354,7 +2358,7 @@ def _build_icmp_digest():
         top_ips = conn.execute(
             f"SELECT ip, country, province, city, isp, COUNT(*) c "
             f"FROM bans {where} GROUP BY ip "
-            f"ORDER BY c DESC, ip LIMIT 10", args).fetchall()
+            f"ORDER BY c DESC, ip LIMIT {NOTIFY_ICMP_DIGEST_TOP}", args).fetchall()
         hours = conn.execute(
             f"SELECT CAST(strftime('%H', ts, 'unixepoch', 'localtime') "
             f"AS INTEGER) h, COUNT(*) c FROM bans {where} GROUP BY h",
@@ -2394,7 +2398,7 @@ def _build_icmp_digest():
         f"  ISP Top5: {_fmt_counter(_counter_or_unknown(isps), 5)}",
         f"  时段分布（本地时间）: {hour_str}",
         "",
-        "高频来源 Top10",
+        f"高频来源 Top{NOTIFY_ICMP_DIGEST_TOP}",
     ]
     for i, (ip, country, province, city, isp, cnt) in enumerate(top_ips, 1):
         loc = "/".join(x or UNKNOWN for x in (country, province, city, isp))

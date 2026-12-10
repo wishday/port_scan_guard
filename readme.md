@@ -884,6 +884,7 @@ sudo rm -rf /root/port_scan_guard
 | `NOTIFY_ICMP_PROBE` | `1` | 仅记录模式 ICMP 的发信策略：`0` 不发、`1` 随扫描聚合发、`2` 每日摘要（见 17.10） |
 | `NOTIFY_QUIET_START` | `""` | 免打扰开始，如 `"23:00"`；与结束成对填写 |
 | `NOTIFY_QUIET_END` | `""` | 免打扰结束，如 `"07:00"` |
+| `NOTIFY_ICMP_DIGEST_TOP` | `100` | 模式 2 摘要里"高频来源"最多列几条（最小 1） |
 | `NOTIFY_RETRY` | `3` | 发送失败重试次数（不含首次） |
 
 开启后启动时校验以下内容，非法直接退出并打印中文原因：
@@ -892,7 +893,7 @@ sudo rm -rf /root/port_scan_guard
 - `SMTP_SECURITY` 只能是 `ssl` / `starttls` / `none`；
 - `SMTP_FROM`（或 `SMTP_USER`）是合法地址；`SMTP_USER` 非空时授权码必填；
 - `SMTP_TO` 非空且每项含 `@`；
-- `NOTIFY_INTERVAL >= 10`、`NOTIFY_MAX_PENDING >= 1`、`NOTIFY_MAX_LINES >= 1`、`NOTIFY_RETRY >= 0`；
+- `NOTIFY_INTERVAL >= 10`、`NOTIFY_MAX_PENDING >= 1`、`NOTIFY_MAX_LINES >= 1`、`NOTIFY_ICMP_DIGEST_TOP >= 1`、`NOTIFY_RETRY >= 0`（均须为整数）；
 - `NOTIFY_ICMP_PROBE` 只能是整数 `0` / `1` / `2`（写 `True` / `False` 会被拒绝，请改 `1` / `0`）；
 - `NOTIFY_ICMP_PROBE = 2` 时必须配置免打扰：摘要固定在 `NOTIFY_QUIET_END` 发送，留空会直接退出；
 - 免打扰开始/结束必须同时填写或同时留空，格式 `HH:MM` 且两者不同。
@@ -1069,6 +1070,8 @@ Port Scan Guard 邮件通知
 
 **统计口径**是“去重后入库条数”，不是原始 ping 包数——同一源 IP 有 10 秒去重窗口。
 
+“高频来源”最多列出 `NOTIFY_ICMP_DIGEST_TOP` 条（默认 100）。SQL 的 `LIMIT` 与正文标题共用该值，改一处即可；超过上限才追加“其余省略”那行。
+
 主题与正文示例：
 
 ```
@@ -1088,7 +1091,7 @@ Port Scan Guard ICMP 探测摘要
   ISP Top5: 电信 60，Rostelecom 60，Level3 60
   时段分布（本地时间）: 00-06时 72 / 06-12时 72 / 12-18时 36 / 18-24时 0
 
-高频来源 Top10
+高频来源 Top100
   1. 45.9.0.100  中国/广东/深圳/电信  30 次
   2. 45.9.1.101  美国/加州/洛杉矶/Level3  30 次
   3. 45.9.2.102  俄罗斯/莫斯科/莫斯科/Rostelecom  30 次
