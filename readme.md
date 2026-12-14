@@ -35,7 +35,7 @@
 - 同时记录 ICMP echo-request（ping）探测：默认只写数据库，不加黑名单、不丢包——用于审计"谁在探测 NAS 是否在线"；把 `ENABLE_ICMP_BAN` 设为 `True` 可改为同样拉黑 24 小时。
 - 规则挂在 `prerouting` 链、优先级 `-110`，即位于 Docker DNAT（`-100`）之前，`saddr` / `dport` 都是原始值。
 - 封禁时查询 IP 归属地（离线库优先；任一字段缺失时改用在线结果），记录写入 SQLite，便于筛选统计。
-- 可选通过 SMTP 发送封禁通知：`ban` / `ban_failed` / `dry_run` 都会发信，支持限速聚合与免打扰推迟；ICMP 探测可按需关闭，或改成每天一封统计摘要，详见[十七、邮件通知](#十七邮件通知可选)。
+- 可选通过 SMTP 发送封禁通知：`ban` / `ban_failed` / `dry_run` 的邮件策略可设 `0` 不发 / `1` 实时 / `2` 每日摘要，支持限速聚合与免打扰推迟；ICMP 探测可按需关闭，或改成每天一封统计摘要，详见[十七、邮件通知](#十七邮件通知可选)。
 
 **能保护**
 
@@ -856,8 +856,9 @@ sudo rm -rf /root/port_scan_guard
 
 ### 17.1 行为概述
 
-- `NOTIFY_ENABLED` 是**独立总开关**，与 `DRY_RUN` 无关：开启后 `ban`、`ban_failed`、`dry_run` 都会发信，主题会标注 `[DRY_RUN]`。
-- ICMP 仅记录模式（`ENABLE_ICMP_BAN=False`）的事件由 `NOTIFY_ICMP_PROBE` 单独控制，取值 `0` / `1` / `2`：不发、随端口扫描一起聚合发、每日摘要发（详见 [17.10](#1710-icmp-每日摘要模式-2)）；ICMP 封禁本身走 `ban()`，属于正常封禁通知，不受该项影响。
+- `NOTIFY_ENABLED` 是**独立总开关**，与 `DRY_RUN` 无关；总开关开启后是否发信由 `NOTIFY_BAN` / `NOTIFY_ICMP_PROBE` 决定（默认都会发信），`DRY_RUN=True` 时主题会标注 `[DRY_RUN]`。
+- 封禁类事件（`ban` / `ban_failed` / `dry_run`，含端口扫描与 ICMP 封禁）由 `NOTIFY_BAN` 控制，取值 `0` / `1` / `2`：不发、实时通知、每日摘要（详见 [17.11](#1711-封禁每日摘要模式-2)）；模式 2 下 `ban_failed` 例外，仍走实时通知。
+- ICMP 仅记录模式（`ENABLE_ICMP_BAN=False`）的事件由 `NOTIFY_ICMP_PROBE` 单独控制，取值 `0` / `1` / `2`：不发、实时通知（同一聚合规则）、每日摘要发（详见 [17.10](#1710-icmp-每日摘要模式-2)）；ICMP 封禁本身走 `ban()`，属于封禁类事件，由 `NOTIFY_BAN` 控制（见 17.11）。
 - 通知在独立线程完成，SMTP 连接/认证/发送**不会阻塞**日志消费、封禁和写库。
 - 首条事件立即发送；之后 `NOTIFY_INTERVAL` 内的事件合并成一封，窗口结束再发。
 - 免打扰期间只入队不发信，结束后合并成一封补发。
@@ -881,10 +882,12 @@ sudo rm -rf /root/port_scan_guard
 | `NOTIFY_INTERVAL` | `300` | 聚合窗口（秒），最小 10 |
 | `NOTIFY_MAX_PENDING` | `5000` | 内存中最多攒多少条，超出丢最旧 |
 | `NOTIFY_MAX_LINES` | `100` | 单封邮件最多列多少条明细 |
-| `NOTIFY_ICMP_PROBE` | `1` | 仅记录模式 ICMP 的发信策略：`0` 不发、`1` 随扫描聚合发、`2` 每日摘要（见 17.10） |
+| `NOTIFY_BAN` | `1` | 封禁类事件发信策略：`0` 不发、`1` 实时通知、`2` 每日摘要（见 17.11）；模式 2 下 `ban_failed` 仍实时发送 |
+| `NOTIFY_ICMP_PROBE` | `1` | 仅记录模式 ICMP 的发信策略：`0` 不发、`1` 实时通知、`2` 每日摘要（见 17.10） |
 | `NOTIFY_QUIET_START` | `""` | 免打扰开始，如 `"23:00"`；与结束成对填写 |
 | `NOTIFY_QUIET_END` | `""` | 免打扰结束，如 `"07:00"` |
 | `NOTIFY_ICMP_DIGEST_TOP` | `100` | 模式 2 摘要里"高频来源"最多列几条（最小 1） |
+| `NOTIFY_BAN_DIGEST_TOP` | `100` | 封禁摘要（模式 2）里"高频来源"最多列几条（最小 1） |
 | `NOTIFY_RETRY` | `3` | 发送失败重试次数（不含首次） |
 
 开启后启动时校验以下内容，非法直接退出并打印中文原因：
@@ -893,9 +896,9 @@ sudo rm -rf /root/port_scan_guard
 - `SMTP_SECURITY` 只能是 `ssl` / `starttls` / `none`；
 - `SMTP_FROM`（或 `SMTP_USER`）是合法地址；`SMTP_USER` 非空时授权码必填；
 - `SMTP_TO` 非空且每项含 `@`；
-- `NOTIFY_INTERVAL >= 10`、`NOTIFY_MAX_PENDING >= 1`、`NOTIFY_MAX_LINES >= 1`、`NOTIFY_ICMP_DIGEST_TOP >= 1`、`NOTIFY_RETRY >= 0`（均须为整数）；
-- `NOTIFY_ICMP_PROBE` 只能是整数 `0` / `1` / `2`（写 `True` / `False` 会被拒绝，请改 `1` / `0`）；
-- `NOTIFY_ICMP_PROBE = 2` 时必须配置免打扰：摘要固定在 `NOTIFY_QUIET_END` 发送，留空会直接退出；
+- `NOTIFY_INTERVAL >= 10`、`NOTIFY_MAX_PENDING >= 1`、`NOTIFY_MAX_LINES >= 1`、`NOTIFY_ICMP_DIGEST_TOP >= 1`、`NOTIFY_BAN_DIGEST_TOP >= 1`、`NOTIFY_RETRY >= 0`（均须为整数）；
+- `NOTIFY_BAN` 与 `NOTIFY_ICMP_PROBE` 只能是整数 `0` / `1` / `2`（写 `True` / `False` 会被拒绝，请改 `1` / `0`）；
+- `NOTIFY_BAN = 2` 或 `NOTIFY_ICMP_PROBE = 2` 时必须配置免打扰：摘要固定在 `NOTIFY_QUIET_END` 发送，留空会直接退出；
 - 免打扰开始/结束必须同时填写或同时留空，格式 `HH:MM` 且两者不同。
 
 > 注意：`NOTIFY_ENABLED = "False"`（带引号）在 Python 里是真值，会静默开启通知。脚本会直接拒绝字符串，要求真正的 `True`/`False`。
@@ -955,7 +958,7 @@ SMTP_USER = "yourname@gmail.com"
 - 结束后第一封加 `[免打扰延迟]`，正文注明“免打扰期间暂存，结束后补发”；
 - 队列超过 `NOTIFY_MAX_PENDING` 时丢最旧，下一封注明丢弃条数；
 - 免打扰期间停服，未发送的事件会丢弃（数据库记录不受影响）；
-- 模式 2 的 ICMP 每日摘要也挂在免打扰结束时刻发送，所以开启模式 2 必须先配置免打扰（见 17.10）。
+- 模式 2 的每日摘要（ICMP 与封禁各自独立一封）也挂在免打扰结束时刻发送，所以开启模式 2 必须先配置免打扰（见 17.10 / 17.11）。
 
 ### 17.5 邮件内容
 
@@ -1011,8 +1014,9 @@ Port Scan Guard 邮件通知
 正式启动后，横幅会打印通知状态：
 
 ```
-[*] 邮件通知：smtp.qq.com:465 SSL，收件人 1 个，聚合 300s（首条立即），免打扰 23:00-07:00
-[*] 邮件通知：ICMP 仅记录事件 随端口扫描聚合发送
+[*] 邮件通知：smtp.qq.com:465 SSL，收件人 1 个，免打扰 23:00-07:00
+[*] 邮件通知：封禁事件 实时通知（聚合 300s，首条立即）
+[*] 邮件通知：ICMP 仅记录事件 实时通知（同一聚合规则，免打扰暂存）
 ```
 
 ### 17.7 安全注意
@@ -1115,6 +1119,60 @@ Port Scan Guard ICMP 探测摘要
 - 时区按本机 `localtime`。容器里若 `TZ=UTC`，`"07:00"` 指的是 UTC 时间，部署时需确认。
 
 > 升级提示：`NOTIFY_ICMP_PROBE` 原来是 `True`/`False`，现在是整数三态。原地保留 `True` 会启动失败并提示改成 `1`——有意为之，避免“看起来还是布尔值”的混淆。
+
+### 17.11 封禁每日摘要（模式 2）
+
+`NOTIFY_BAN` 控制封禁类事件（`result` 为 `ban` / `ban_failed` / `dry_run`，含端口扫描与 ICMP 封禁）的邮件策略：
+
+| `NOTIFY_BAN` | 行为 |
+|---|---|
+| `0` | 不发邮件；数据库与 journal 仍照常记录 |
+| `1`（默认） | 与原先 `NOTIFY_ENABLED=True` 行为完全一致：首条立即、窗口聚合、免打扰暂存补发（见 17.4） |
+| `2` | 不进实时队列，只写库；每天在免打扰结束时发一封统计摘要 |
+
+**模式 2 的特殊之处**：`result=ban_failed` 例外——它仍走实时通知（与模式 1 一样受免打扰暂存约束），因为失败意味着 nft 规则未生效、防护出现空窗，不能等到第二天早上才知道。它也照常计入次日摘要的“封禁失败”数量。模式 0 下全部不发。
+
+**发送时刻**与 ICMP 摘要相同，固定为 `NOTIFY_QUIET_END`（免打扰结束），因此模式 2 必须配置免打扰，`NOTIFY_QUIET_START` / `NOTIFY_QUIET_END` 留空时启动直接退出。与 ICMP 摘要各自独立发送：当 `NOTIFY_BAN=2` 且 `NOTIFY_ICMP_PROBE=2` 时，免打扰结束会收到**两封**摘要（封禁一封、ICMP 一封），两者失败退避互不阻塞。
+
+**触发条件**同样是“免打扰刚结束”的一次性翻转事件：重启不补发，停机跨过锚点当天不发，不需要持久化状态。
+
+**数据源**是数据库：查询截至发送时刻过去 24 小时 `result IN ('ban','ban_failed','dry_run')` 的入库记录。不依赖内存队列，不受 `NOTIFY_MAX_PENDING` 丢最旧影响；`ban_failed` 的失败原因未入库，摘要只给数量，具体原因查 `journalctl`。没有记录时不发并清掉待发标记。
+
+**摘要正文示例**：
+
+```
+Port Scan Guard 封禁摘要
+实例: port_scan_guard_host
+统计窗口: 2026-12-09 07:00 ~ 2026-12-10 07:00（过去 24 小时）
+说明: 仅统计入库记录（result=ban / ban_failed / dry_run，含端口扫描与 ICMP 封禁）；同一来源在去重窗口内只记一条，条数不等于原始触发次数。
+
+汇总
+  事件条数: 120 条
+  去重来源 IP: 118 个
+  结果: ban 110 / 失败 8 / dry_run 2
+  类型: 端口扫描 115 / ICMP 5
+  封禁时长: 86400s × 110
+  国家 Top5: 中国 60，美国 30，俄罗斯 30
+  ISP Top5: 电信 60，Cloudflare 30，Rostelecom 30
+  端口 Top5: TCP/22 80，TCP/3389 12，UDP/53 5
+  时段分布（本地时间）: 00-06时 10 / 06-12时 40 / 12-18时 50 / 18-24时 20
+  ★ 封禁失败 8 条（原因未入库，可查 journalctl 服务日志；模式 2 下已实时通知）
+
+高频来源 Top100
+  1. 1.2.3.4  中国/广东/深圳/电信  2 次
+  2. 5.6.7.8  美国/California/Los Angeles/Cloudflare  1 次
+  ...（其余 116 个来源省略，可查询数据库）
+```
+
+- 主题示例：`[port_scan_guard_host] 封禁摘要 120 条（12-10）`，`DRY_RUN=True` 时前缀 `[DRY_RUN]`；
+- “高频来源”上限由 `NOTIFY_BAN_DIGEST_TOP` 控制（默认 100），SQL 与标题共用该值；
+- 发送失败按 30s / 60s / 120s 退避，次数沿用 `NOTIFY_RETRY`；查询失败固定 300s 重试；用尽后当天不再重试；
+- 查询走独立只读连接，复用现有 `idx_ts` 索引，不新建索引；
+- 启动横幅会打印当前策略：
+
+```
+[*] 邮件通知：封禁事件 每日 07:00（免打扰结束）发一封汇总（ban_failed 仍实时发送）
+```
 
 ---
 
