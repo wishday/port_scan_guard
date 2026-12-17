@@ -61,10 +61,12 @@ from typing import Optional
 #  ✔容器中部署需要打开宿主机内核参数，允许容器nft日志写到内核: sudo sysctl -w net.netfilter.nf_log_all_netns=1，同时需要把内核日志挂载到容器只读: -v /var/log/kern.log:/var/log/kern.log:ro
 # ============================================================
 TCP_PORTS = [
+    20,         # FTP Data（主动模式）
     21,         # FTP
     22,         # SSH
     23,         # Telnet
     25,         # SMTP
+    31,         # MasterParadise 木马
     53,         # DNS (TCP)
     69,         # TFTP
     80,         # HTTP
@@ -77,28 +79,43 @@ TCP_PORTS = [
     143,        # IMAP
     161,        # SNMP
     162,        # SNMP Trap
+    177,        # Xmanager/Xwin
     389,        # LDAP
     443,        # HTTPS
     445,        # SMB
+    456,        # HACKERSPARADISE 木马
     465,        # SMTPS
     500,        # ISAKMP
-    514,        # Syslog
+    502,        # Modbus TCP
+    512,        # rexec（明文远程执行）
+    513,        # rlogin（明文远程登录）
+    514,        # rsh / Syslog
     515,        # LPD
     548,        # AFP
     554,        # RTSP
+    555,        # PhAse1.0 / IniKiller 木马
     587,        # SMTP Submission
     631,        # IPP/CUPS
     636,        # LDAPS
+    666,        # AttackFTP / SatanzBackdoor 木马
+    802,        # Modbus TCP（附加端口）
     873,        # Rsync
     993,        # IMAPS
     995,        # POP3S
+    1001,       # Silencer / WebEx 木马
+    1025,       # netspy 等木马
+    1033,       # netspy 等木马
+    1051,       # Modbus TCP（附加端口）
+    1070,       # netspy 等木马
     1080,       # SOCKS Proxy
     1194,       # OpenVPN
+    1243,       # SubSeven
     1433,       # MSSQL
     1521,       # Oracle DB
     1701,       # L2TP
     1723,       # PPTP
     1883,       # MQTT
+    1999,       # BackDoor（通用后门）
     #2017,       # v2raya WebUI
     2049,       # NFS
     2082,       # cPanel
@@ -106,27 +123,41 @@ TCP_PORTS = [
     2222,       # SSH 替代
     2323,       # Telnet 替代
     2345,       # 迅雷远程下载
-    2375,       # Docker API
+    2375,       # Docker API（明文无认证）
     2376,       # Docker TLS
+    2583,       # WinCrash
     3000,       # Node/Grafana / MoviePilot
+    3093,       # Backdoors / botnet 通信
     3260,       # iSCSI
     3306,       # MySQL
     3389,       # RDP
+    3700,       # Portal of Doom
+    4001,       # Modbus TCP（附加端口）
+    4443,       # Metasploit Meterpreter 反向 HTTPS
     4444,       # Metasploit
     4533,       # Navidrome
+    4899,       # Radmin
+    4950,       # ICQ Trojan
+    4951,       # ICQ Trojan
     5000,       # Flask / Synology DSM HTTP
     5001,       # Synology DSM HTTPS
     5244,       # OpenList / AList
+    5252,       # Modbus TCP（附加端口）
     5432,       # PostgreSQL
+    5554,       # Sasser
     5555,       # ADB
     5601,       # Kibana
+    5631,       # PCAnywhere
+    5632,       # PCAnywhere
     5672,       # RabbitMQ
     5900,       # VNC
     5985,       # WinRM HTTP
     5986,       # WinRM HTTPS
+    6129,       # DameWare
     6379,       # Redis
     6443,       # Kubernetes API
     6667,       # IRC
+    6711,       # SubSeven
     6881,       # qBittorrent BT
     7001,       # WebLogic
     7002,       # WebLogic SSL
@@ -138,15 +169,20 @@ TCP_PORTS = [
     8080,       # HTTP 替代
     8081,       # HTTP 替代
     8082,       # HTTP 替代
+    8083,       # Jenkins / JBoss 等应用服务器
+    8084,       # Jenkins / JBoss 等应用服务器
+    8085,       # Jenkins / JBoss 等应用服务器
     8086,       # InfluxDB
+    8087,       # Jenkins / JBoss 等应用服务器
     8088,       # Hadoop YARN
+    8089,       # cPanel / 虚拟主机控制面板
     8090,       # Xiaomusic / 通用 HTTP
     8096,       # Jellyfin HTTP
     8123,       # Home Assistant
     8161,       # ActiveMQ
     8300,       # Emby HTTP
     8384,       # Syncthing WebUI
-    8443,       # HTTPS 替代
+    8443,       # HTTPS 替代 / PowerShell Empire C2
     8883,       # MQTT TLS
     8888,       # Jupyter
     8920,       # Jellyfin / Emby HTTPS
@@ -154,7 +190,9 @@ TCP_PORTS = [
     9000,       # PHP-FPM / SonarQube
     9001,       # Supervisor
     9042,       # Cassandra
-    9090,       # Cockpit / Dashboard
+    9080,       # WebSphere HTTP
+    9081,       # WebSphere HTTPS
+    9090,       # Cockpit / Dashboard / WebSphere 管理控制台
     9091,       # Transmission RPC
     9092,       # Kafka
     9200,       # Elasticsearch
@@ -163,19 +201,39 @@ TCP_PORTS = [
    # 9443,      # Portainer
     9999,       # 通用管理
     10000,      # Webmin
+    10050,      # Zabbix Agent
+    10051,      # Zabbix Server
+    10081,      # HOST2-NS
+    10082,      # AMANDA
     10250,      # Kubelet
+    10255,      # Kubelet 只读端口（无认证/授权）
     11211,      # Memcached
+    12345,      # NetBus
+    12346,      # NetBus
     15672,      # RabbitMQ 管理
     16601,      # Lucky
+    20000,      # DNP3
     22000,      # Syncthing 数据传输
     26666,     # samwaf
     27017,      # MongoDB
     27018,      # MongoDB 分片
+    31337,      # Back Orifice
+    31789,      # Hack'a'Tack RAT
     32400,      # Plex
+    37611,      # 自定义恶意软件 C2 / RAT 通道
+    44818,      # EtherNet/IP
     50000,      # SAP
+    50050,      # Cobalt Strike / Sharpc2
     50070,      # Hadoop NameNode
+    50501,      # TEMP.Veles C2
     51413,      # Transmission BT
+    53531,      # dnscat2（DNS 隧道）
+    54320,      # Back Orifice 2000
+    54321,      # PCAnywhere 后门
+    55553,      # Metasploit RPC / Armitage
+    57230,      # Covenant C2
     61616,      # ActiveMQ
+    65000,      # Devil RAT
 ]
 
 # 只提供 UDP 服务的端口。默认全空。
@@ -183,8 +241,14 @@ UDP_PORTS = [
     123,        # NTP
     161,        # SNMP
     162,        # SNMP Trap
-    1900,       # UPnP/SSDP
     514,        # Syslog
+    1434,       # MSSQL Browser（SQL Slammer）
+    1900,       # UPnP/SSDP
+    2049,       # NFS (UDP)
+    5353,       # mDNS
+    5632,       # PCAnywhere
+    31337,      # Back Orifice
+    53531,      # dnscat2（DNS 隧道）
 ]
 
 # ============================================================
