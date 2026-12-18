@@ -245,7 +245,7 @@ UDP_PORTS = [
     1434,       # MSSQL Browser（SQL Slammer）
     1900,       # UPnP/SSDP
     2049,       # NFS (UDP)
-    5353,       # mDNS
+    #5353,      # mDNS
     5632,       # PCAnywhere
     31337,      # Back Orifice
     53531,      # dnscat2（DNS 隧道）
@@ -505,12 +505,12 @@ DB_VACUUM_AFTER_CLEANUP = False  # 清理后是否 VACUUM（重写全库，慎�
 #   ban()，属于封禁类事件，由 NOTIFY_BAN 控制。
 # ★ 授权码只保存在本文件：仓库里请保持空值，部署机 chmod 600 后再填写。
 NOTIFY_ENABLED      = False
-SMTP_HOST           = ""          # 如 smtp.qq.com
+SMTP_HOST           = "smtp.qq.com"
 SMTP_PORT           = 465
 SMTP_SECURITY       = "ssl"       # ssl(465) | starttls(587) | none(25，明文，不推荐)
-SMTP_USER           = ""
+SMTP_USER           = ""          # SMTP 登录账号（通常为完整邮箱地址，如 "xxx@qq.com"）
 SMTP_PASSWORD       = ""          # 授权码，不是登录密码
-SMTP_FROM           = ""          # 留空则用 SMTP_USER
+SMTP_FROM           = ""          # 发件人地址（From），留空则用 SMTP_USER
 SMTP_TO             = []          # 收件人列表，如 ["a@example.com"]
 SMTP_TIMEOUT        = 10          # 连接/读取超时（秒）
 
@@ -535,9 +535,9 @@ NOTIFY_BAN          = 1
 # 封禁通知，不受本项影响。
 # ★ 模式 2 的发送时刻固定为 NOTIFY_QUIET_END（免打扰结束），因此必须配置
 #   免打扰时段；未配置时启动校验会提示，不会静默不发。
-NOTIFY_ICMP_PROBE   = 1
-NOTIFY_QUIET_START  = ""          # 免打扰开始，如 "23:00"；留空表示关闭
-NOTIFY_QUIET_END    = ""          # 免打扰结束，如 "07:00"
+NOTIFY_ICMP_PROBE   = 2
+NOTIFY_QUIET_START  = "23:00"     # 免打扰开始；留空表示关闭
+NOTIFY_QUIET_END    = "08:30"     # 免打扰结束，模式 2 摘要在此刻发送
 # 模式 2 摘要正文里"高频来源"最多列几条。SQL 与标题共用，改一处即可；
 # 仅 NOTIFY_ICMP_PROBE=2 时生效，超过上限才追加"其余省略"那行。
 NOTIFY_ICMP_DIGEST_TOP = 100
@@ -905,7 +905,7 @@ def _validate_notify_config(errs):
             errs.append(
                 f"{' / '.join(need)} 为 2 时摘要固定在免打扰结束时发送，但当前"
                 "未配置免打扰时段；请填写 NOTIFY_QUIET_START 与 "
-                'NOTIFY_QUIET_END（如 "23:00" 与 "07:00"）')
+                'NOTIFY_QUIET_END（如 "23:00" 与 "08:30"）')
 
 
 def _validate_config():
